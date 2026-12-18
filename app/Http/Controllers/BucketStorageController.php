@@ -6,6 +6,7 @@ use App\Models\Bucket;
 use App\Models\Folder;
 use App\Models\StoredFile;
 use Illuminate\Http\Request;
+use Illuminate\Support\Facades\Http;
 use Illuminate\Support\Facades\Storage;
 use Illuminate\Support\Str;
 
@@ -25,7 +26,7 @@ class BucketStorageController extends Controller
         if ($request->filled('search')) {
             $keyword = trim($request->search);
             $files = StoredFile::with(['bucket', 'folder'])
-                ->where('original_name', 'like', "%{$keyword}%")
+                ->whereRaw('LOWER(original_name) LIKE ?', ['%' . strtolower($keyword) . '%'])
                 ->latest()
                 ->get();
         } elseif ($activeBucket) {
@@ -44,7 +45,7 @@ class BucketStorageController extends Controller
             }
         }
 
-        $totalBytes = StoredFile::sum('size');
+        $totalBytes = (int) StoredFile::sum('size');
         $totalUsed = $this->formatBytes($totalBytes);
 
         return view('storage.index', compact(
@@ -69,7 +70,10 @@ class BucketStorageController extends Controller
         }
 
         $bucket = Bucket::firstOrCreate(['name' => $slugName]);
-        Storage::disk('public')->makeDirectory("buckets/{$bucket->name}");
+
+        if (!$this->useSupabase()) {
+            Storage::disk('public')->makeDirectory("buckets/{$bucket->name}");
+        }
 
         return redirect()->route('storage.index', ['bucket' => $bucket->name])
             ->with('success', "Bucket '{$bucket->name}' berhasil dibuat.");
@@ -77,7 +81,15 @@ class BucketStorageController extends Controller
 
     public function destroyBucket(Bucket $bucket)
     {
-        Storage::disk('public')->deleteDirectory("buckets/{$bucket->name}");
+        $files = $bucket->files()->get();
+        foreach ($files as $file) {
+            $this->deleteStoredObject($file->stored_path);
+        }
+
+        if (!$this->useSupabase()) {
+            Storage::disk('public')->deleteDirectory("buckets/{$bucket->name}");
+        }
+
         $bucketName = $bucket->name;
         $bucket->delete();
 
@@ -93,6 +105,9 @@ class BucketStorageController extends Controller
         ]);
 
         $folderName = preg_replace('/[^A-Za-z0-9_\-]/', '_', trim($request->name));
+        if (empty($folderName)) {
+            return back()->withErrors(['name' => 'Nama folder tidak valid.']);
+        }
 
         $folder = Folder::create([
             'bucket_id' => $bucket->id,
@@ -100,7 +115,9 @@ class BucketStorageController extends Controller
             'name' => $folderName,
         ]);
 
-        Storage::disk('public')->makeDirectory($folder->storageDirectory());
+        if (!$this->useSupabase()) {
+            Storage::disk('public')->makeDirectory($folder->storageDirectory());
+        }
 
         return redirect()->route('storage.index', array_filter([
             'bucket' => $bucket->name,
@@ -114,7 +131,16 @@ class BucketStorageController extends Controller
         $parentId = $folder->parent_id;
         $folderName = $folder->name;
 
-        Storage::disk('public')->deleteDirectory($folder->storageDirectory());
+        $folderIds = $this->collectFolderIds($folder);
+        $files = StoredFile::whereIn('folder_id', $folderIds)->get();
+        foreach ($files as $file) {
+            $this->deleteStoredObject($file->stored_path);
+        }
+
+        if (!$this->useSupabase()) {
+            Storage::disk('public')->deleteDirectory($folder->storageDirectory());
+        }
+
         $folder->delete();
 
         return redirect()->route('storage.index', array_filter([
@@ -125,9 +151,10 @@ class BucketStorageController extends Controller
 
     public function uploadFiles(Request $request, Bucket $bucket)
     {
+        $maxKb = $this->useSupabase() ? 4096 : 20480;
         $request->validate([
             'files' => 'required|array',
-            'files.*' => 'file|max:20480',
+            'files.*' => "file|max:{$maxKb}",
             'folder_id' => 'nullable|exists:folders,id',
         ]);
 
@@ -145,7 +172,30 @@ class BucketStorageController extends Controller
 
             $originalName = $uploadedFile->getClientOriginalName();
             $safeFilename = time() . '_' . preg_replace('/[^A-Za-z0-9._\-]/', '_', $originalName);
-            $storedPath = $uploadedFile->storeAs($directory, $safeFilename, 'public');
+
+            if ($this->useSupabase()) {
+                $storedPath = $directory . '/' . $safeFilename;
+                $url = rtrim(config('services.supabase.url'), '/');
+                $key = config('services.supabase.key');
+                $supabaseBucket = config('services.supabase.bucket');
+
+                $response = Http::withHeaders([
+                    'Authorization' => 'Bearer ' . $key,
+                    'apikey' => $key,
+                    'x-upsert' => 'true',
+                ])->withBody(
+                    file_get_contents($uploadedFile->getRealPath()),
+                    $uploadedFile->getMimeType() ?: 'application/octet-stream'
+                )->post("{$url}/storage/v1/object/{$supabaseBucket}/{$storedPath}");
+
+                if ($response->failed()) {
+                    return back()->withErrors([
+                        'files' => 'Gagal unggah ke Supabase Storage (kode ' . $response->status() . '). Periksa pengaturan Supabase di Vercel.',
+                    ]);
+                }
+            } else {
+                $storedPath = $uploadedFile->storeAs($directory, $safeFilename, 'public');
+            }
 
             StoredFile::create([
                 'bucket_id' => $bucket->id,
@@ -165,7 +215,8 @@ class BucketStorageController extends Controller
 
     public function destroyFile(StoredFile $file)
     {
-        Storage::disk('public')->delete($file->stored_path);
+        $this->deleteStoredObject($file->stored_path);
+
         $bucketName = $file->bucket->name;
         $folderId = $file->folder_id;
         $file->delete();
@@ -174,6 +225,36 @@ class BucketStorageController extends Controller
             'bucket' => $bucketName,
             'folder' => $folderId,
         ]))->with('success', 'File berhasil dihapus.');
+    }
+
+    private function useSupabase(): bool
+    {
+        return !empty(config('services.supabase.url')) && !empty(config('services.supabase.key'));
+    }
+
+    private function deleteStoredObject(string $storedPath): void
+    {
+        if ($this->useSupabase()) {
+            $url = rtrim(config('services.supabase.url'), '/');
+            $key = config('services.supabase.key');
+            $supabaseBucket = config('services.supabase.bucket');
+
+            Http::withHeaders([
+                'Authorization' => 'Bearer ' . $key,
+                'apikey' => $key,
+            ])->delete("{$url}/storage/v1/object/{$supabaseBucket}/{$storedPath}");
+        } else {
+            Storage::disk('public')->delete($storedPath);
+        }
+    }
+
+    private function collectFolderIds(Folder $folder): array
+    {
+        $ids = [$folder->id];
+        foreach ($folder->children()->get() as $child) {
+            $ids = array_merge($ids, $this->collectFolderIds($child));
+        }
+        return $ids;
     }
 
     private function formatBytes(int $bytes): string

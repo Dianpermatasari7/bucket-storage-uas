@@ -36,4 +36,16 @@ class StoredFile extends Model
         }
         return $bytes . ' B';
     }
+    public function getFileUrlAttribute(): string
+    {
+        $supabaseUrl = rtrim((string) config('services.supabase.url'), '/');
+        $supabaseKey = config('services.supabase.key');
+
+        if (!empty($supabaseUrl) && !empty($supabaseKey)) {
+            $supabaseBucket = config('services.supabase.bucket');
+            return "{$supabaseUrl}/storage/v1/object/public/{$supabaseBucket}/{$this->stored_path}";
+        }
+
+        return '/storage/' . ltrim($this->stored_path, '/');
+    }
 }
