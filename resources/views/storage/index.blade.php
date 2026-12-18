@@ -198,8 +198,7 @@
                                 </td>
                                 <td class="py-3 px-4 text-gray-500 text-xs">{{ $file->formatted_size }}</td>
                                 <td class="py-3 px-4 text-right space-x-3">
-                                    <a href=<a href="{{ $file->file_url }}" target="_blank" class="text-xs font-medium text-blue-600 hover:underline">Lihat</a>
-                                       class="text-xs font-medium text-blue-600 hover:underline">Lihat</a>
+                                    <a href="{{ $file->file_url }}" target="_blank" rel="noopener noreferrer" class="text-xs font-medium text-blue-600 hover:underline">Lihat</a>
                                     <form method="POST" action="{{ route('files.destroy', $file) }}" class="inline"
                                           onsubmit="return confirm('Hapus file {{ $file->original_name }}?')">
                                         @csrf
